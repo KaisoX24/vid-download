@@ -54,6 +54,14 @@ Multiple URLs download in parallel and are automatically zipped into a single ar
 | `--retries` | | `0` | Retry count for rate-limited or transient failures. Permanent failures (not found, forbidden) are never retried. |
 | `--continue-on-error` / `--stop-on-error` | | continue | Whether one failed URL should stop the rest of a batch. |
 
+### Tab completion (optional)
+
+```
+vid-download --install-completion
+```
+
+Restart your terminal afterwards. This enables tab completion for flags and for the `-o` path.
+
 ### Fully unattended example
 
 ```
