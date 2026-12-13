@@ -1,7 +1,7 @@
 from pathlib import Path
 from questionary import form,select,confirm,path,text,ValidationError,Validator
 from urllib.parse import urlparse
-from vid_download.styles.styles import custom_style,confirm_style
+from styles.styles import custom_style,confirm_style
 
 class _ValidateUrl(Validator):
     def validate(self,document:str):
