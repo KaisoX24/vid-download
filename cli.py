@@ -1,43 +1,51 @@
 import shutil
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor,as_completed
-from typing import List,Optional,Required
+from typing import List,Optional
+from uuid import uuid4
+
 import typer
 from rich.progress import Progress,BarColumn,TextColumn,TimeRemainingColumn
-from uuid import uuid4
+
 import interactive
 from env_check import ensure_env_ready
 from download import download_video
 from zip_files import zip_downloaded_files
 from errors.errors import DownloadFailure,FetchError
-from models.data_models import url_info,task_completion
+from models.data_models import url_info,task_completion,config
+from helpers.helper import complete_path,_move_unique,_choice
 
 app=typer.Typer(add_completion=True)
 
 RETRYABLE={FetchError.RATE_LIMITED,FetchError.UNKNOWN}
 
-@app.command()
+@app.command(epilog="Tip: run `vid-download --install-completion` to enable tab completion.")
 def main(
     urls:List[str]=typer.Argument(
         None,help="One or more media urls. Omit for guided interactive mode."
     ),
     format:Optional[str]=typer.Option(
         None,'--format','-f',
+        callback=_choice(('mp4','mp3')),
         help="mp4 or mp3. Applies to every URL if set; otherwise asked per URL.",
     ),
     resolution:Optional[str]=typer.Option(
         None,'--resolution','-r',
+        callback=_choice(('best', '480p', '720p', '1080p')),
         help="Best/480P/720P/1080P (mp4 only)."
     ),
     bitrate:Optional[str]=typer.Option(
         None,'--bitrate','-b',
+        callback=_choice(('128k', '192k', '256k', '320k')),
         help="128k/192k/256k/320k (mp3 only)."
     ),
     output:Optional[Path]=typer.Option(
-        None, "--output", "-o", help="Save directory. Prompted for if not set."
+        None, "--output", "-o", help="Save directory. Prompted for if not set.",
+        autocompletion=complete_path
     ),
-        workers: Optional[int] = typer.Option(
-        None, "--workers", "-w", help="Max parallel downloads. Defaults to min(len(urls), 8)."
+    workers: Optional[int] = typer.Option(
+        None, "--workers", "-w", help="Max parallel downloads. Defaults to min(len(urls), 8).",
+        min=1
     ),
     zip_output: Optional[bool] = typer.Option(
         None, "--zip/--no-zip", help="Zip a multi-URL batch. Defaults to on for >1 URL."
@@ -58,10 +66,27 @@ def main(
 
     ensure_env_ready()
 
-    urls=list(urls) if urls else []
+    urls = list(urls) if urls else []
+    if urls:
+        unique = list(dict.fromkeys(u.strip() for u in urls))
+        if len(unique) < len(urls):
+            typer.secho(f"Skipped {len(urls) - len(unique)} duplicate URL(s).",
+                        fg=typer.colors.BRIGHT_YELLOW)
+        urls = unique
+    shared_config=None
 
     if not urls:
         urls=interactive.collect_urls(_ask_count())
+        if len(urls)>1:
+            batch_config=interactive.batch_config()
+
+            if batch_config=='shared':
+                task_format=interactive.ask_format()
+                shared_config=config(
+                    file_type=task_format,
+                    selected_res=interactive.ask_resolution() if task_format=='mp4' else None,
+                    audio_quality=interactive.ask_bitrate() if task_format=='mp3' else None,
+                )
 
     resolved_output=_resolve_output(output,yes)
 
@@ -73,23 +98,38 @@ def main(
         batch_folder=appdata/f'batch_{uuid4().hex[:8]}'
         batch_folder.mkdir(exist_ok=True,parents=True)
 
-    dest_for_downloads:Path=batch_folder if is_batch else resolved_output
+    def _task_dest(i:int) ->Path:
+        if not is_batch:
+            return resolved_output
+        d=batch_folder/f"task_{i}"
+        d.mkdir(parents=True,exist_ok=True)
+        return d
 
-    tasks:List[url_info]=[_build_task(url,dest_for_downloads,format,resolution,bitrate,yes)
-           for url in urls]
+    try:
+        if shared_config is not None:
+            tasks:List[url_info]=[_build_task(url,_task_dest(i),shared_config.file_type,
+                                            shared_config.selected_res,shared_config.audio_quality,yes)
+                    for i,url in enumerate(urls)]
+        else:
+            tasks:List[url_info]=[_build_task(url,_task_dest(i),format,resolution,bitrate,yes)
+                for i,url in enumerate(urls)]
 
-    resolved_workers=workers or min(len(tasks),8)
-    should_zip=zip_output if zip_output is not None else is_batch
+        resolved_workers=workers or min(len(tasks),8)
+        should_zip=zip_output if zip_output is not None else is_batch
 
-    results:list[task_completion]=_download_all(tasks,resolved_workers,retries,continue_on_error)
+        results:list[task_completion]=_download_all(tasks,resolved_workers,retries,continue_on_error)
+        any_ok=any(r.success for r in results)
 
-    if is_batch and should_zip and batch_folder and batch_folder.exists():
-        typer.secho('\n 📦 Zipping Files...',fg=typer.colors.CYAN)
-        zip_downloaded_files(resolved_output,batch_folder)
-        typer.secho(f'\n ✅ Zip complete: {resolved_output}',fg=typer.colors.BRIGHT_GREEN,bold=True)
+        if is_batch and should_zip and any_ok and batch_folder and batch_folder.exists():
+            typer.secho('\n 📦 Zipping Files...',fg=typer.colors.CYAN)
+            zip_downloaded_files(resolved_output,batch_folder)
+            typer.secho(f'\n ✅ Zip complete: {resolved_output}',fg=typer.colors.BRIGHT_GREEN,bold=True)
 
-    if batch_folder and batch_folder.exists():
-        shutil.rmtree(batch_folder,ignore_errors=True)
+        elif is_batch and batch_folder and batch_folder.exists():
+            _move_unique(batch_folder,resolved_output)
+    finally:
+        if batch_folder and batch_folder.exists():
+            shutil.rmtree(batch_folder,ignore_errors=True)
 
     _print_summary(results)
     if any(not r.success for r in results):
@@ -137,8 +177,8 @@ def _build_task(task_url:str, output_path:Path, task_format:str, resolution:str,
     return url_info(
         url=task_url,
         file_type=task_format.lower(),
-        selected_res=task_res.lower() if task_res is not None else task_res,
-        audio_quality=task_bitrate.lower() if task_bitrate is not None else task_bitrate,
+        selected_res=task_res.lower() if task_res else None,
+        audio_quality=task_bitrate.lower() if task_bitrate else None,
         output_path=output_path
     )
 
@@ -201,12 +241,14 @@ def _download_all(tasks:list[url_info],max_workers,retries,continue_on_error) ->
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures={executor.submit(run_one,task) for task in tasks}
             for future in as_completed(futures):
+                if future.cancelled():
+                    continue
+
                 results.append(future.result())
-                if not results[-1].success and not continue_on_error:
+                if not results[-1].success and not continue_on_error and not stop_requested:
                     stop_requested=True
                     for f in futures:
                         f.cancel()
-                    break
     if stop_requested:
         typer.secho("\nStopped after a failure (--stop-on-error).",fg=typer.colors.BRIGHT_RED,bold=True)
 
