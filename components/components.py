@@ -1,6 +1,7 @@
 from pathlib import Path
 from questionary import form,select,confirm,path,text,ValidationError,Validator
 from urllib.parse import urlparse
+
 from styles.styles import custom_style,confirm_style
 
 class _ValidateUrl(Validator):
@@ -18,6 +19,15 @@ class _ValidateUrl(Validator):
                 message="Please Enter a Valid Url!!"
             )
 
+class _ValidateInt(Validator):
+    def validate(self,document):
+        value=document.text.strip()
+        if not value.isdecimal() or int(value)<1:
+            raise ValidationError(
+                message="Please enter a whole number greater than 0.",
+                cursor_position=len(document.text),
+            )
+
 
 def url_component(message:str)->str|None:
     url=text(
@@ -28,6 +38,23 @@ def url_component(message:str)->str|None:
     url=url.ask()
     return url
 
+def num_component(message:str)->str|None:
+    num=text(
+        message=message,
+        validate=_ValidateInt,
+        style=custom_style
+    )
+    num=num.ask()
+    return num
+
+def trim_component_want(message:str)->bool:
+    wants=confirm(
+        message=message,
+        default=False,
+        style=confirm_style
+    )
+    wants=wants.ask()
+    return wants
 
 def selection_form(message:str,options:list[str],default):
     selection_form = form(
