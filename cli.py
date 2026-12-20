@@ -7,13 +7,14 @@ from uuid import uuid4
 import typer
 from rich.progress import Progress,BarColumn,TextColumn,TimeRemainingColumn
 
-import interactive
+import interactive as interactive
+from components.components import num_component
 from env_check import ensure_env_ready
 from download import download_video
 from zip_files import zip_downloaded_files
 from errors.errors import DownloadFailure,FetchError
 from models.data_models import url_info,task_completion,config
-from helpers.helper import complete_path,_move_unique,_choice
+from helpers.helper import complete_path,_move_unique,_choice,dedupe_urls,_expand_all,parse_time
 
 app=typer.Typer(add_completion=True)
 
@@ -50,6 +51,12 @@ def main(
     zip_output: Optional[bool] = typer.Option(
         None, "--zip/--no-zip", help="Zip a multi-URL batch. Defaults to on for >1 URL."
     ),
+    start: Optional[str] = typer.Option(
+    None, "--start", help="Trim start, in seconds."
+    ),
+    end: Optional[str] = typer.Option(
+        None, "--end", help="Trim end, in seconds."
+    ),
     yes: bool = typer.Option(
         False, "--yes", "-y",
         help="Never prompt anything not explicitly flagged uses a sane default instead.",
@@ -66,26 +73,31 @@ def main(
 
     ensure_env_ready()
 
+    start_sec,end_sec=parse_time(start),parse_time(end)
+    if end_sec is not None and end_sec <= (start_sec or 0):
+        raise typer.BadParameter("--end must be greater than --start.")
+
     urls = list(urls) if urls else []
     if urls:
-        unique = list(dict.fromkeys(u.strip() for u in urls))
-        if len(unique) < len(urls):
-            typer.secho(f"Skipped {len(urls) - len(unique)} duplicate URL(s).",
-                        fg=typer.colors.BRIGHT_YELLOW)
-        urls = unique
+        urls=dedupe_urls(_expand_all(urls))
+
     shared_config=None
 
     if not urls:
-        urls=interactive.collect_urls(_ask_count())
+        urls=_expand_all(interactive.collect_urls(_ask_count()))
         if len(urls)>1:
             batch_config=interactive.batch_config()
 
             if batch_config=='shared':
+                urls=dedupe_urls(urls)
+                start,end=interactive.ask_trim()
                 task_format=interactive.ask_format()
                 shared_config=config(
                     file_type=task_format,
                     selected_res=interactive.ask_resolution() if task_format=='mp4' else None,
                     audio_quality=interactive.ask_bitrate() if task_format=='mp3' else None,
+                    start_time=start,
+                    end_time=end
                 )
 
     resolved_output=_resolve_output(output,yes)
@@ -108,10 +120,11 @@ def main(
     try:
         if shared_config is not None:
             tasks:List[url_info]=[_build_task(url,_task_dest(i),shared_config.file_type,
-                                            shared_config.selected_res,shared_config.audio_quality,yes)
-                    for i,url in enumerate(urls)]
+                                                shared_config.selected_res,shared_config.audio_quality,
+                                                shared_config.start_time,shared_config.end_time,yes,ask_time=False)
+                                                    for i,url in enumerate(urls)]
         else:
-            tasks:List[url_info]=[_build_task(url,_task_dest(i),format,resolution,bitrate,yes)
+            tasks:List[url_info]=[_build_task(url,_task_dest(i),format,resolution,bitrate,start_sec,end_sec,yes)
                 for i,url in enumerate(urls)]
 
         resolved_workers=workers or min(len(tasks),8)
@@ -137,15 +150,11 @@ def main(
     
 def _ask_count() -> int:
     "Asks the user for the amount of files to be downloaded"
-    while True:
-        raw = typer.prompt("How many files do you want to download?")
-        try:
-            n = int(raw)
-            if n > 0:
-                return n
-            typer.secho("Please enter a number greater than 0.",fg=typer.colors.BRIGHT_YELLOW,bold=True)
-        except ValueError:
-            typer.secho("Please enter a valid number.",fg=typer.colors.BRIGHT_RED,bold=True)
+    n=num_component(message="How many files do you want to download?")
+    if n is not None:
+        return int(n)
+    raise typer.Exit(103)
+
 
 def _resolve_output(output: Optional[Path], yes: bool) -> Path:
     "Gets the output directory if not exists makes one"
@@ -158,7 +167,7 @@ def _resolve_output(output: Optional[Path], yes: bool) -> Path:
         return default
     return interactive.ask_output_path()
 
-def _build_task(task_url:str, output_path:Path, task_format:str, resolution:str, bitrate:str, yes:bool) -> dict:
+def _build_task(task_url:str, output_path:Path, task_format:str|None, resolution:str|None, bitrate:str|None, start_time:float, end_time:float, yes:bool, ask_time:bool=True) -> dict:
 
     if task_format is None:
         task_format = "mp4" if yes else interactive.ask_format()
@@ -173,12 +182,17 @@ def _build_task(task_url:str, output_path:Path, task_format:str, resolution:str,
         task_bitrate = bitrate
         if task_bitrate is None:
             task_bitrate = "192k" if yes else interactive.ask_bitrate()
+
+    if ask_time and not yes and start_time is None and end_time is None:
+        start_time,end_time=interactive.ask_trim()
  
     return url_info(
         url=task_url,
         file_type=task_format.lower(),
         selected_res=task_res.lower() if task_res else None,
         audio_quality=task_bitrate.lower() if task_bitrate else None,
+        start_time=start_time,
+        end_time=end_time,
         output_path=output_path
     )
 
@@ -186,22 +200,37 @@ def _download_all(tasks:list[url_info],max_workers,retries,continue_on_error) ->
     results:list[task_completion]=[]
     stop_requested=False
 
+    if any(t.start_time is not None or t.end_time is not None for t in tasks):
+        typer.secho(
+            "ℹ Trimmed downloads can take longer, since the clip is cut while streaming.",
+            fg=typer.colors.BRIGHT_YELLOW,
+        )
+
     with Progress(
-        TextColumn("[bold blue]{task.fields[label]}"),
-        BarColumn(),
-        TextColumn("{task.percentage:>3.0f}%"),
+        TextColumn("[bold #E2E8F0]{task.fields[label]}"),
+        BarColumn(
+            style="#475569",
+            complete_style="#8B5CF6",
+            finished_style="#38BDF8",
+            pulse_style="#A78BFA",
+        ),
+        TextColumn("[#38BDF8]{task.percentage:>3.0f}%"),
         TimeRemainingColumn()) as progress:
 
-        progress_ids={task.url:progress.add_task('download',label=_short(task.url),total=100)
+        progress_ids={task.task_id : progress.add_task(
+                        'download',
+                        label=_short(task.url),
+                        total=None if (task.start_time is not None or task.end_time is not None) else 100)
+
             for task in tasks
         }
 
         def run_one(task:url_info):
             attempt=0
-            task_id=progress_ids[task.url]
+            task_id=progress_ids[task.task_id]
 
             def on_progress(pct):
-                progress.update(task_id,completed=pct*100)
+                progress.update(task_id,total=100,completed=pct*100)
 
             while True:
                 try:
@@ -211,6 +240,8 @@ def _download_all(tasks:list[url_info],max_workers,retries,continue_on_error) ->
                         audio_quality=task.audio_quality,
                         file_type=task.file_type,
                         output_path=task.output_path,
+                        start=task.start_time,
+                        end=task.end_time,
                         progress_callback=on_progress,
                     )
                     return task_completion(
