@@ -1,7 +1,12 @@
 from pathlib import Path
 
+from questionary import text
+import typer
+
 from models.options import bitrate_options,res_options,format_options,config_options
-from components.components import selection_form,select_path,url_component
+from components.components import selection_form,select_path,url_component,trim_component_want
+from styles.styles import custom_style
+from helpers.helper import parse_time
 
 def _exit_program():
     import typer
@@ -16,6 +21,7 @@ def collect_urls(count:int) -> list[str]:
             _exit_program()
         urls.append(url.strip())
     return urls
+
 
 def batch_config() -> str:
     "Config for Batch Download"
@@ -69,6 +75,36 @@ def ask_format() ->str:
         
         return media_format['first']
 
+def ask_trim() ->tuple[float|None,float|None]:
+    "Asks whether to trim, returns (start, end) in seconds"
+    wants=trim_component_want("Trim a section?")
+    if wants is None:
+        _exit_program()
+
+    if not wants:
+        return None,None
+
+    while True:
+        raw_start:str=text("Start (blank = beginning):",style=custom_style).ask()
+        if raw_start is None:
+            _exit_program()
+        raw_end:str=text("End (blank = till the end):",style=custom_style).ask()
+        if raw_end is None:
+            _exit_program()
+
+        try:
+            start=parse_time(raw_start.strip() or None)
+            end=parse_time(raw_end.strip() or None)
+        except typer.BadParameter as e:
+            typer.secho(e.message,fg=typer.colors.BRIGHT_RED)
+            continue
+
+        if end is not None and end <= (start or 0):
+            typer.secho("End must be greater than start.",fg=typer.colors.BRIGHT_RED)
+            continue
+
+        return start,end
+    
 def ask_output_path(default:str="downloads") -> Path:
     "Makes the directory for the users save location"
     save_dir = select_path(
