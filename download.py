@@ -1,7 +1,8 @@
 import time
 from pathlib import Path
 import yt_dlp
-import yt_dlp.utils as ytdlpError
+from yt_dlp.utils import DownloadError,download_range_func
+
 from errors.check_errors import classify_download_errors
 from errors.errors import DownloadFailure
 
@@ -40,11 +41,13 @@ def progress_hook(d, progress_callback=None, status_callback=None, state=None):
 
 
 def download_video(
-    url,
-    selected_res="best",
-    audio_quality="192k",
-    file_type="mp4",
-    output_path="downloads",
+    url:str,
+    selected_res:str="best",
+    audio_quality:str="192k",
+    file_type:str="mp4",
+    output_path:str="downloads",
+    start:float|None=None,
+    end:float|None=None,
     progress_callback=None,
     status_callback=None,
 ):
@@ -52,11 +55,11 @@ def download_video(
 
     Path(output_path).mkdir(parents=True, exist_ok=True)
 
-    format_map = {
-        "best": "bestvideo+bestaudio/best",
-        "480p": "bestvideo[height<=480]+bestaudio/best",
-        "720p": "bestvideo[height<=720]+bestaudio/best",
-        "1080p": "bestvideo[height<=1080]+bestaudio/best",
+    res_sort = {
+        "best": [],
+        "480p": ["res:480"],
+        "720p": ["res:720"],
+        "1080p": ["res:1080"],
     }
 
     audio_map = {
@@ -71,12 +74,19 @@ def download_video(
         "restrictfilenames": True,
         "noplaylist": True,
         "quiet": True,
+        "verbose":False
     }
+
+    if start is not None or end is not None:
+        ydl_opts['download_ranges']=download_range_func(
+            None,[(start or 0,end if end is not None else float("inf"))]
+        )
 
     if file_type == "mp4":
         ydl_opts.update(
-            {
-                "format": format_map[selected_res],
+            {   
+                "format" : "bestvideo+bestaudio/best",
+                "format_sort": res_sort[selected_res],
                 "merge_output_format": "mp4",
                 "postprocessors": [
                     {
@@ -121,10 +131,26 @@ def download_video(
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])
-    except ytdlpError.DownloadError as e:
+    except DownloadError as e:
         raise DownloadFailure(classify_download_errors(e),str(e)) from e
 
     if progress_callback:
         progress_callback(1.0)
     if status_callback:
         status_callback("Download complete!")
+
+def expand_playlist(url:str)->list[str]:
+    "Returns the video urls in a playlist"
+    
+    opts={"extract_flat":"in_playlist","quiet":True,"noplaylist":True}
+    try:
+        with yt_dlp.YoutubeDL(opts)as ydl:
+            info=ydl.extract_info(url,download=False)
+
+    except DownloadError as e:
+        raise DownloadFailure(classify_download_errors(e),str(e)) from e
+
+    if info.get("_type")!="playlist":
+        return [url]
+
+    return [entry['url'] for entry in info['entries'] if entry]
