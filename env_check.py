@@ -3,7 +3,6 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from functools import lru_cache
 
 CONFIG_DIR = Path.home() / '.vid-download'
 MARKER_FILE = CONFIG_DIR / 'setup_complete.json'
@@ -18,21 +17,6 @@ _DENO_INSTALL_CMD = {
     'MAC/LIN': 'curl -fsSL https://deno.land/install.sh | sh',
 }
 
-def ensure_env_ready() -> None:
-    """Ensures Deno and ffmpeg are both available before entering the CLI app."""
-    status = _load_status()
-
-    if not status.get('deno'):
-        _ensure_deno()
-        status['deno'] = True
-        _save_status(status)
-
-    if not status.get('ffmpeg'):
-        _ensure_ffmpeg()
-        status['ffmpeg'] = True
-        _save_status(status)
-
-
 def _load_status() -> dict:
     if MARKER_FILE.exists():
         try:
@@ -41,20 +25,33 @@ def _load_status() -> dict:
             return {}
     return {}
 
-
 def _save_status(status: dict) -> None:
     MARKER_FILE.write_text(json.dumps(status))
 
 
-def _ensure_deno() -> None:
+def ensure_env_ready() -> None:
+    """Ensures Deno and ffmpeg are both available before entering the CLI app."""
+
+    status=_load_status()
+
+    if not status.get('deno'):
+        status['deno']=_ensure_deno()
+        _save_status(status)
+
+    if not status.get('ffmpeg'):
+        status['ffmpeg']=_ensure_ffmpeg()
+        _save_status(status)
+
+
+def _ensure_deno() -> bool|None:
     if shutil.which('deno'):
-        _sanity_check(['deno', '--version'], "Deno")
-        return
+        _sanity_check(['deno', '--version'], "Deno",allow_path_miss=True)
+        return True
 
     ans = input("Deno runtime is not installed. Install now? [Y/n]: ").strip().lower()
     if ans not in ('', 'y', 'yes'):
         print("Skipping Deno install. Some sites may fail to download without it.")
-        return
+        return False
 
     print("Installing Deno runtime...")
     if IS_WINDOWS:
@@ -67,17 +64,18 @@ def _ensure_deno() -> None:
         raise SystemExit(1)
 
     _sanity_check(['deno', '--version'], "Deno", allow_path_miss=True)
+    return True
 
 
-def _ensure_ffmpeg() -> None:
+def _ensure_ffmpeg() -> bool|None:
     if shutil.which('ffmpeg'):
-        _sanity_check(['ffmpeg', '-version'], "ffmpeg")
-        return
+        _sanity_check(['ffmpeg', '-version'], "ffmpeg",allow_path_miss=True)
+        return True
 
     ans = input("ffmpeg is not installed (required for all downloads). Install now? [Y/n]: ").strip().lower()
     if ans not in ('', 'y', 'yes'):
         print("Skipping ffmpeg install. Downloads will fail without it.")
-        return
+        return False
 
     print("Installing ffmpeg...")
     installed = False
@@ -124,6 +122,7 @@ def _ensure_ffmpeg() -> None:
         raise SystemExit(1)
 
     _sanity_check(['ffmpeg', '-version'], "ffmpeg", allow_path_miss=True)
+    return True
 
 
 def _try_install(cmd) -> bool:
